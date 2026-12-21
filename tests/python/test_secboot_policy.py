@@ -1286,3 +1286,23 @@ int main(void)
                         ("audit", defines[:2] + ["SECBOOT_AUDIT", "SECBOOT_SECURE_FLAVOUR"])):
         binary = build(tmp_path, name, other, test, key=key, one_unit=True)
         assert marker[:16] not in binary.read_bytes()
+
+
+def test_unprovisioned_owner_template_refuses_before_signature_check(tmp_path):
+    key = tmp_path / "empty.pub"
+    key.write_bytes(bytes(32))
+    defines = ["CHAINLOADING", "ESP_STAGE2", "SECBOOT_ENFORCE", "SECBOOT_SECURE_FLAVOUR"]
+    test = r"""
+int main(void)
+{
+    u8 record[116] = {0}, body[32] = {0};
+    struct measurement m = {0};
+    verify_verdict = SECBOOT_VERIFIED;
+    assert(check_record(record, sizeof(record), body, sizeof(body), SIG_FORM_PAYLOADS, &m) ==
+           SECBOOT_UNKNOWN_KEY);
+    assert(!verify_form);
+    assert(secboot_enforcing());
+    return 0;
+}
+"""
+    run(build(tmp_path, "blank", defines, test, key=key, one_unit=True))

@@ -40,12 +40,14 @@
  * Let the owner signer find the policy in an authenticated build. Use this very
  * key for verification so the descriptor cannot drift from the compiled key.
  */
-static const struct {
+#define SECBOOT_STAGE2_OWNER 1
+static const volatile struct {
     char magic[16];
     u8 key[32];
     u32 floor;
 } stage2_policy = {"AURORA-S2-ENF01", SECBOOT_PUBKEY_INIT, SECBOOT_MIN_SECURITY_VERSION};
-#define secboot_pubkey stage2_policy.key
+#elif defined(SECBOOT_EMPTY_OWNER_SLOT)
+#error "an empty owner key is only supported by secure, enforcing ESP Stage 2 templates"
 #endif
 #endif
 
@@ -287,7 +289,19 @@ static const u8 *trusted_key(const u8 *record, u32 *min_secver)
 #else
     UNUSED(record);
 #endif
+#ifdef SECBOOT_STAGE2_OWNER
+    /* A distributor may leave an empty slot for the owner to fill before
+     * signing. Load it at runtime even when it was zero at compile time. */
+    static u8 owner[32];
+    u8 present = 0;
+    for (size_t i = 0; i < sizeof(owner); i++) {
+        owner[i] = stage2_policy.key[i];
+        present |= owner[i];
+    }
+    return present ? owner : NULL;
+#else
     return secboot_pubkey;
+#endif
 }
 
 static enum secboot_verdict check_record(const u8 *record, size_t record_size, const u8 *covered,
@@ -297,6 +311,8 @@ static enum secboot_verdict check_record(const u8 *record, size_t record_size, c
         return SECBOOT_BAD_FORMAT;
     u32 min_secver;
     const u8 *key = trusted_key(record, &min_secver);
+    if (!key)
+        return SECBOOT_UNKNOWN_KEY;
     u32 v = aura_secboot_verify(record + SIG_TAG_LEN + 4, record_size - SIG_TAG_LEN - 4, covered,
                                 covered_len, key, min_secver, form, m->sha256, &m->security_version,
                                 m->key_id);

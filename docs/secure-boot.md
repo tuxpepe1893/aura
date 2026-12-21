@@ -142,6 +142,30 @@ Developer, audit and test-key builds omit this descriptor. Its presence is
 only a format hint. Verify the exact head against the trusted build and
 obtain the expected public key independently.
 
+### Preparing an unsigned distributor template
+
+A distributor can build the same secure ESP configuration with a 32-byte
+all-zero file as `SECBOOT_PUBKEY`. Only the enforcing secure ESP profile
+accepts that placeholder. An empty slot refuses every signature before
+invoking the verifier. The test-key escape hatch is unavailable in this
+profile.
+
+Before composition, verify the package and obtain the public key from the
+owner's trusted signing configuration. Personalize a copy of the empty head.
+
+```sh
+python3 tools/secboot_sign.py fill-stage2-key --pub /path/to/owner.pub \
+    aura-owner-template.bin aura-owner.bin
+```
+
+This command accepts a bare template with exactly one empty slot. It
+refuses a populated key, trailing data, the published test key and an
+existing output. The floor and every executable byte outside the 32-byte
+slot must stay identical to the trusted build. Keep the source template
+separate. Do not write an unprovisioned or unsigned image to the ESP.
+
+### Signing the final payloads
+
 After seeding U-Boot with the owner's public EFI variables, the matching
 `aurora-secboot` hook calls `sign_enforced_payloads` on the combined bytes.
 The 4096-byte payload record starts at the load header's footprint.

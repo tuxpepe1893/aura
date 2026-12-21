@@ -264,3 +264,37 @@ def test_nested_owner_payloads():
         changed[len(head) + off] ^= 1
         with pytest.raises(ValueError):
             mod.verify_enforced_payloads(bytes(changed), public, 5)
+
+
+def test_owner_template_is_single_use_and_preserves_the_floor(tmp_path):
+    import importlib.util
+    import struct
+    import pytest
+    spec = importlib.util.spec_from_file_location("secboot_sign", ROOT / "tools/secboot_sign.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    seed = bytes(range(32))
+    owner = mod.pubkey(seed)
+    raw = aura_stage2()
+    offset = 0x1000
+    desc = mod.ENFORCED_STAGE2 + bytes(32) + struct.pack("<I", 7)
+    head = raw[:offset] + desc + raw[offset + len(desc):]
+    source, key, output = (tmp_path / n for n in ("head", "owner.pub", "out"))
+    source.write_bytes(head)
+    key.write_bytes(owner)
+    assert run("fill-stage2-key", "--pub", key, source, output).returncode == 0
+    filled = output.read_bytes()
+    assert filled == head[:offset + 16] + owner + head[offset + 48:]
+    assert mod.verify_enforced_payloads(mod.sign_enforced_payloads(filled + b"tail", seed, 7), owner, 7)
+    with pytest.raises(ValueError):
+        mod.sign_enforced_payloads(filled + b"tail", seed, 6)
+    with pytest.raises(ValueError):
+        mod.sign_enforced_payloads(head + b"tail", seed, 7)
+    assert run("fill-stage2-key", "--pub", key, source, output).returncode != 0
+    for invalid in (owner[:-1], owner + b"x", bytes(32), PUB.read_bytes()):
+        with pytest.raises(ValueError):
+            mod.fill_stage2_key(head, invalid)
+    for bad in (raw, b"", filled, head + b"tail", head + mod.FOOTER, head[:-8],
+                head.replace(b"AURALOAD", b"BADIMAGE"), head.replace(b"STACKBOT", b"BADSTACK")):
+        with pytest.raises(ValueError):
+            mod.fill_stage2_key(bad, owner)

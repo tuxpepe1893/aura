@@ -27,9 +27,26 @@
 #include "libfdt/libfdt.h"
 #include "tinf/tinf.h"
 
+#ifndef SECBOOT_MIN_SECURITY_VERSION
+#define SECBOOT_MIN_SECURITY_VERSION 0
+#endif
+
 #if defined(SECBOOT_ENFORCE) || defined(SECBOOT_AUDIT)
 #include "../build/secboot_key.h" /* secboot_pubkey[32], from SECBOOT_PUBKEY */
 #define SECBOOT_CHECKS 1
+#if defined(ESP_STAGE2) && defined(SECBOOT_ENFORCE) && defined(SECBOOT_SECURE_FLAVOUR) && \
+    !defined(SECBOOT_ALLOW_TEST_KEY)
+/*
+ * Let the owner signer find the policy in an authenticated build. Use this very
+ * key for verification so the descriptor cannot drift from the compiled key.
+ */
+static const struct {
+    char magic[16];
+    u8 key[32];
+    u32 floor;
+} stage2_policy = {"AURORA-S2-ENF01", SECBOOT_PUBKEY_INIT, SECBOOT_MIN_SECURITY_VERSION};
+#define secboot_pubkey stage2_policy.key
+#endif
 #endif
 
 /*
@@ -49,10 +66,6 @@ static const char stage_name[] = "stage2";
 static const char stage_name[] = "stage1";
 #else
 static const char stage_name[] = "aura";
-#endif
-
-#ifndef SECBOOT_MIN_SECURITY_VERSION
-#define SECBOOT_MIN_SECURITY_VERSION 0
 #endif
 
 #define KEY_FLAG_ENFORCE 1u /* key block flags: the installer chose enforce for this Stage 1 */
@@ -164,6 +177,9 @@ void secboot_measure(const char *component, const void *data, size_t size,
     struct measurement *m = add(component, verdict);
     if (!m)
         return;
+    /* A valid envelope alone cannot endorse a child outside its coverage. */
+    if (verdict != SECBOOT_VERIFIED)
+        all_verified = false;
     if (data && size)
         aura_sha256(data, size, m->sha256);
     char h[17];
@@ -770,8 +786,10 @@ static int import_previous(void *dt, int chosen, int node, int *idx, bool *prev_
         if (m.verdict != SECBOOT_VERIFIED || strcmp(f[1], "enforce"))
             *prev_verified = false;
 #ifdef ESP_STAGE2
-        if (add_entry(dt, node, (*idx)++, f[0], f[1], &m) < 0)
+        if (add_entry(dt, node, (*idx)++, f[0], f[1], &m) < 0) {
+            *prev_verified = false;
             sep_csr_record_failed();
+        }
 #else
         add_entry(dt, node, (*idx)++, f[0], f[1], &m);
 #endif
@@ -815,6 +833,7 @@ void secboot_export_fdt(void *dt)
     node = fdt_subnode_offset(dt, chosen, "aurora,boot-security");
     for (size_t i = 0; i < log_cnt; i++) {
         if (add_entry(dt, node, idx++, stage_name, policy_name(), &mlog[i]) < 0) {
+            all_verified = false;
 #ifdef ESP_STAGE2
             sep_csr_record_failed();
 #endif

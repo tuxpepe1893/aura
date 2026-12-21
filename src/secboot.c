@@ -27,9 +27,28 @@
 #include "libfdt/libfdt.h"
 #include "tinf/tinf.h"
 
+#ifndef SECBOOT_MIN_SECURITY_VERSION
+#define SECBOOT_MIN_SECURITY_VERSION 0
+#endif
+
 #if defined(SECBOOT_ENFORCE) || defined(SECBOOT_AUDIT)
 #include "../build/secboot_key.h" /* secboot_pubkey[32], from SECBOOT_PUBKEY */
 #define SECBOOT_CHECKS 1
+#if defined(ESP_STAGE2) && defined(SECBOOT_ENFORCE) && defined(SECBOOT_SECURE_FLAVOUR) && \
+    !defined(SECBOOT_ALLOW_TEST_KEY)
+/*
+ * Let the owner signer find the policy in an authenticated build. Use this very
+ * key for verification so the descriptor cannot drift from the compiled key.
+ */
+#define SECBOOT_STAGE2_OWNER 1
+static const volatile struct {
+    char magic[16];
+    u8 key[32];
+    u32 floor;
+} stage2_policy = {"AURORA-S2-ENF01", SECBOOT_PUBKEY_INIT, SECBOOT_MIN_SECURITY_VERSION};
+#elif defined(SECBOOT_EMPTY_OWNER_SLOT)
+#error "an empty owner key is only supported by secure, enforcing ESP Stage 2 templates"
+#endif
 #endif
 
 /*
@@ -49,10 +68,6 @@ static const char stage_name[] = "stage2";
 static const char stage_name[] = "stage1";
 #else
 static const char stage_name[] = "aura";
-#endif
-
-#ifndef SECBOOT_MIN_SECURITY_VERSION
-#define SECBOOT_MIN_SECURITY_VERSION 0
 #endif
 
 #define KEY_FLAG_ENFORCE 1u /* key block flags: the installer chose enforce for this Stage 1 */
@@ -87,8 +102,10 @@ static size_t log_cnt;
 static bool all_verified = true;
 static bool any_verified = false;
 #ifdef SECBOOT_CHECKS
-/* The end of the bytes a verified aura_sig record covers. */
+/* The bytes a verified (or test-key) aura_sig record covers, and its verdict. */
+static const u8 *covered_start;
 static const u8 *covered_end;
+static enum secboot_verdict covered_verdict = SECBOOT_MEASURED;
 #endif
 
 static const char *verdict_name(enum secboot_verdict v)
@@ -162,6 +179,9 @@ void secboot_measure(const char *component, const void *data, size_t size,
     struct measurement *m = add(component, verdict);
     if (!m)
         return;
+    /* A valid envelope alone cannot endorse a child outside its coverage. */
+    if (verdict != SECBOOT_VERIFIED)
+        all_verified = false;
     if (data && size)
         aura_sha256(data, size, m->sha256);
     char h[17];
@@ -208,21 +228,27 @@ static bool key_block_valid(void)
     return valid;
 }
 
+#ifndef SECBOOT_ENFORCE
 static bool block_enforces(void)
 {
     return key_block_valid() && (key_block.flags & KEY_FLAG_ENFORCE);
 }
+#endif
 #else
+#ifndef SECBOOT_ENFORCE
 static bool block_enforces(void)
 {
     return false;
 }
 #endif
+#endif
 #else
+#ifndef SECBOOT_ENFORCE
 static bool block_enforces(void)
 {
     return false;
 }
+#endif
 #endif
 
 bool secboot_enforcing(void)
@@ -263,7 +289,19 @@ static const u8 *trusted_key(const u8 *record, u32 *min_secver)
 #else
     UNUSED(record);
 #endif
+#ifdef SECBOOT_STAGE2_OWNER
+    /* A distributor may leave an empty slot for the owner to fill before
+     * signing. Load it at runtime even when it was zero at compile time. */
+    static u8 owner[32];
+    u8 present = 0;
+    for (size_t i = 0; i < sizeof(owner); i++) {
+        owner[i] = stage2_policy.key[i];
+        present |= owner[i];
+    }
+    return present ? owner : NULL;
+#else
     return secboot_pubkey;
+#endif
 }
 
 static enum secboot_verdict check_record(const u8 *record, size_t record_size, const u8 *covered,
@@ -273,6 +311,8 @@ static enum secboot_verdict check_record(const u8 *record, size_t record_size, c
         return SECBOOT_BAD_FORMAT;
     u32 min_secver;
     const u8 *key = trusted_key(record, &min_secver);
+    if (!key)
+        return SECBOOT_UNKNOWN_KEY;
     u32 v = aura_secboot_verify(record + SIG_TAG_LEN + 4, record_size - SIG_TAG_LEN - 4, covered,
                                 covered_len, key, min_secver, form, m->sha256, &m->security_version,
                                 m->key_id);
@@ -330,6 +370,11 @@ static int settle(struct measurement *m, const char *what)
 int secboot_check_payloads(u8 *p, u8 **next)
 {
     *next = p;
+#ifdef SECBOOT_CHECKS
+    covered_start = NULL;
+    covered_end = NULL;
+    covered_verdict = SECBOOT_MEASURED;
+#endif
     bool is_sig = !memcmp(p, SIG_TAG, SIG_TAG_LEN) || !memcmp(p, "m1n1_sig", SIG_TAG_LEN);
     if (!is_sig) {
 #ifdef SECBOOT_CHECKS
@@ -343,6 +388,18 @@ int secboot_check_payloads(u8 *p, u8 **next)
     }
     u32 record_size;
     memcpy(&record_size, p + SIG_TAG_LEN, 4);
+    if (record_size < SIG_TAG_LEN + 4) {
+        *next = NULL;
+#ifdef SECBOOT_CHECKS
+        struct measurement *m = add("payloads", SECBOOT_BAD_FORMAT);
+        if (!m)
+            return -1;
+        return settle(m, "payloads");
+#else
+        printf("secboot: invalid payload signature record size 0x%x\n", record_size);
+        return 0;
+#endif
+    }
     *next = p + record_size;
 #ifdef SECBOOT_CHECKS
     struct measurement *m = add("payloads", SECBOOT_BAD_FORMAT);
@@ -352,21 +409,51 @@ int secboot_check_payloads(u8 *p, u8 **next)
     if (record_size >= SIG_TAG_LEN + 4 + SIG_BODY)
         memcpy(&covered_len, p + SIG_TAG_LEN + 4 + 24, 8);
     /* Bounded by what an ESP Stage 2 can be; the hash runs over this many bytes from *next. */
-    if (covered_len && covered_len <= 0x40000000UL)
+    if (covered_len && covered_len <= 0x40000000UL &&
+        (uintptr_t)*next <= UINTPTR_MAX - (size_t)covered_len)
         m->verdict = check_record(p, record_size, *next, covered_len, SIG_FORM_PAYLOADS, m);
-    if (m->verdict == SECBOOT_VERIFIED || m->verdict == SECBOOT_TEST_KEY)
+    int ret = settle(m, "payloads");
+    if (!ret && (m->verdict == SECBOOT_VERIFIED || m->verdict == SECBOOT_TEST_KEY)) {
+        covered_start = *next;
         covered_end = *next + covered_len;
-    return settle(m, "payloads");
+        covered_verdict = m->verdict;
+    }
+    return ret;
 #else
     printf("secboot: payload signature present, not checked (policy off)\n");
     return 0;
 #endif
 }
 
+enum secboot_verdict secboot_payload_verdict(const void *src, size_t len)
+{
+#ifdef SECBOOT_CHECKS
+    const u8 *p = src;
+    if (!covered_start || !covered_end || !p || !len)
+        return SECBOOT_MEASURED;
+    if ((uintptr_t)p < (uintptr_t)covered_start || (uintptr_t)p >= (uintptr_t)covered_end)
+        return SECBOOT_MEASURED;
+    if (len > (size_t)((uintptr_t)covered_end - (uintptr_t)p))
+        return SECBOOT_MEASURED;
+    return covered_verdict;
+#else
+    UNUSED(src);
+    UNUSED(len);
+    return SECBOOT_MEASURED;
+#endif
+}
+
+#ifdef SECBOOT_CHECKS
+static bool is_img4_end(const u8 *p)
+{
+    return p[0] == 0x30 && p[1] == 0x83 && !memcmp(p + 5, "\x16\x04IMG4", 6);
+}
+#endif
+
 u8 *secboot_payload_next(u8 *p)
 {
 #ifdef SECBOOT_CHECKS
-    if (!secboot_enforcing())
+    if (!refuses_unverified())
         return p;
     static const char *const loader_lines[] = {
         /*
@@ -386,14 +473,14 @@ u8 *secboot_payload_next(u8 *p)
      * Skip what is refused instead of stopping: a stop would also drop the allowed lines after
      * it (nvme.adopt above all, without which a T8140 never reaches its disk again).
      */
-    while (covered_end && p >= covered_end && p[0] && memcmp(p + 5, "\x16\x04IMG4", 6)) {
+    while (covered_end && p >= covered_end && p[0] && !is_img4_end(p)) {
 #ifdef ESP_STAGE2
         /*
          * An image trailer that the loading stage left in place (a Stage 1 older than the
          * trailer appends its lines after it): step over the record and its footer.
          */
         u32 record_size;
-        if (!memcmp(p, SIG_TAG, SIG_TAG_LEN)) {
+        if (!strncmp((const char *)p, SIG_TAG, SIG_TAG_LEN)) {
             memcpy(&record_size, p + SIG_TAG_LEN, 4);
             if (record_size >= SIG_TAG_LEN + 4 + SIG_BODY && record_size <= 4096 &&
                 !memcmp(p + record_size + 8, TRAILER_MAGIC, 8)) {
@@ -409,7 +496,10 @@ u8 *secboot_payload_next(u8 *p)
                 ok = true;
         if (ok)
             return p;
-        u8 *nl = memchr(p, '\n', 2048);
+        size_t len = 0;
+        while (len < 2048 && p[len] && p[len] != '\n')
+            len++;
+        u8 *nl = (len < 2048 && p[len] == '\n') ? p + len : NULL;
         bool text = nl && memchr(p, '=', nl - p);
         for (u8 *c = p; text && c < nl; c++)
             if (*c < 0x20 || *c >= 0x7f)
@@ -586,17 +676,18 @@ static int add_entry(void *dt, int node, int idx, const char *stage, const char 
     int e = fdt_add_subnode(dt, node, nm);
     if (e < 0)
         return e;
-    fdt_setprop_u32(dt, e, "reg", idx);
-    fdt_setprop_string(dt, e, "stage", stage);
-    fdt_setprop_string(dt, e, "policy", policy);
-    fdt_setprop_string(dt, e, "component", m->component);
-    fdt_setprop_string(dt, e, "verdict", verdict_name(m->verdict));
-    fdt_setprop(dt, e, "sha256", m->sha256, sizeof(m->sha256));
-    if (m->signed_record) {
-        fdt_setprop(dt, e, "key-id", m->key_id, sizeof(m->key_id));
-        fdt_setprop_u32(dt, e, "security-version", m->security_version);
-    }
-    return 0;
+    /* Publish a verdict only after its complete measurement fits in the tree. */
+    if (fdt_setprop_u32(dt, e, "reg", idx) < 0 ||
+        fdt_setprop_string(dt, e, "stage", stage) < 0 ||
+        fdt_setprop_string(dt, e, "policy", policy) < 0 ||
+        fdt_setprop_string(dt, e, "component", m->component) < 0 ||
+        fdt_setprop(dt, e, "sha256", m->sha256, sizeof(m->sha256)) < 0)
+        return -1;
+    if (m->signed_record &&
+        (fdt_setprop(dt, e, "key-id", m->key_id, sizeof(m->key_id)) < 0 ||
+         fdt_setprop_u32(dt, e, "security-version", m->security_version) < 0))
+        return -1;
+    return fdt_setprop_string(dt, e, "verdict", verdict_name(m->verdict));
 }
 
 static bool unhex(const char *s, size_t len, u8 *out)
@@ -712,8 +803,10 @@ static int import_previous(void *dt, int chosen, int node, int *idx, bool *prev_
         if (m.verdict != SECBOOT_VERIFIED || strcmp(f[1], "enforce"))
             *prev_verified = false;
 #ifdef ESP_STAGE2
-        if (add_entry(dt, node, (*idx)++, f[0], f[1], &m) < 0)
+        if (add_entry(dt, node, (*idx)++, f[0], f[1], &m) < 0) {
+            *prev_verified = false;
             sep_csr_record_failed();
+        }
 #else
         add_entry(dt, node, (*idx)++, f[0], f[1], &m);
 #endif
@@ -757,6 +850,7 @@ void secboot_export_fdt(void *dt)
     node = fdt_subnode_offset(dt, chosen, "aurora,boot-security");
     for (size_t i = 0; i < log_cnt; i++) {
         if (add_entry(dt, node, idx++, stage_name, policy_name(), &mlog[i]) < 0) {
+            all_verified = false;
 #ifdef ESP_STAGE2
             sep_csr_record_failed();
 #endif
@@ -781,8 +875,7 @@ void secboot_export_fdt(void *dt)
     int flen = 0;
     const char *fl = fdt_getprop(dt, chosen, "aurora,stage1-flavour", &flen);
     char fbuf[8] = {0};
-    if (fl && flen > 0 && flen <= (int)sizeof(fbuf) &&
-        (!strcmp(fl, "dev") || !strcmp(fl, "secure"))) {
+    if (fl && ((flen == 4 && !memcmp(fl, "dev", 4)) || (flen == 7 && !memcmp(fl, "secure", 7)))) {
         memcpy(fbuf, fl, flen);
         fdt_delprop(dt, chosen, "aurora,stage1-flavour");
         chosen = fdt_path_offset(dt, "/chosen");

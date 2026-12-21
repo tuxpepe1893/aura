@@ -62,8 +62,14 @@ u32 aura_secboot_verify(const u8 *body, size_t body_len, const u8 *covered, size
     return fake_verify_verdict;
 }
 
+static bool record_failed;
+static bool refuse_digest;
+static bool exported_verdict;
+static bool exported_unverified;
+
 void sep_csr_record_failed(void)
 {
+    record_failed = true;
 }
 
 u32 sep_csr_event_type_for_component(const char *component)
@@ -117,6 +123,8 @@ int fdt_setprop(void *fdt, int nodeoffset, const char *name, const void *val, in
     (void)name;
     (void)val;
     (void)len;
+    if (refuse_digest && !strcmp(name, "sha256"))
+        return -1;
     return 0;
 }
 
@@ -133,6 +141,10 @@ int fdt_setprop_string(void *fdt, int nodeoffset, const char *name, const char *
 {
     (void)fdt;
     (void)nodeoffset;
+    if (!strcmp(name, "verdict"))
+        exported_verdict = true;
+    if (!strcmp(name, "state") && !strcmp(val, "unverified"))
+        exported_unverified = true;
     if (!strcmp(name, "stage1-flavour")) {
         size_t n = strlen(val);
         assert(n < sizeof(exported_stage1_flavour));
@@ -246,6 +258,20 @@ static void test_export_fdt_unterminated_flavour(void)
 #endif
 
 #ifdef TEST_ENFORCE
+static void test_incomplete_measurement(void)
+{
+    u8 buf[0x140] = {0}, dt[64], *next = NULL;
+
+    fill_sig_header(buf, 0x100, 0x40);
+    assert(secboot_check_payloads(buf, &next) == 0);
+    assert(!record_failed);
+    refuse_digest = true;
+    secboot_export_fdt(dt);
+    assert(record_failed);
+    assert(!exported_verdict);
+    assert(exported_unverified);
+}
+
 static void test_short_tail_no_oob(void)
 {
     u32 rec_size = 0x100;
@@ -315,6 +341,10 @@ int main(int argc, char **argv)
     }
 #endif
 #ifdef TEST_ENFORCE
+    if (!strcmp(argv[1], "incomplete_measurement")) {
+        test_incomplete_measurement();
+        return 0;
+    }
     if (!strcmp(argv[1], "short_tail_no_oob")) {
         test_short_tail_no_oob();
         return 0;

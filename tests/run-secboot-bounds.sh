@@ -107,7 +107,7 @@ build_and_run TEST_AUDIT \
 
 build_and_run TEST_ENFORCE \
     "$(printf '#define CHAINLOADING 1\n#define ESP_STAGE2 1\n#define SECBOOT_ENFORCE 1')" \
-    short_tail_no_oob
+    short_tail_no_oob incomplete_measurement
 
 build_and_run TEST_OFF \
     "$(printf '#define CHAINLOADING 1\n#define ESP_STAGE2 1')" \

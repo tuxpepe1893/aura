@@ -8,6 +8,7 @@
 #include "adt.h"
 #include "aic.h"
 #include "boot_options.h"
+#include "bringup_t8152.h"
 #include "chainload.h"
 #include "cpufreq.h"
 #include "debugport.h"
@@ -19,7 +20,6 @@
 #include "gl2_ftpm_loader.h"
 #include "gxf.h"
 #include "heapblock.h"
-#include "j873.h"
 #include "kboot.h"
 #include "mcc.h"
 #include "memory.h"
@@ -83,12 +83,12 @@ void get_device_info(void)
     /*
      * A production ESP Stage 2 boot publishes the layout by default on chips
      * where default-on hibernation is enabled (currently T6040 and T8142), and
-     * on T8103 when the target device tree declares hibernation support
-     * (apple,wd1-hibernation-backstop on an enabled watchdog node), so Linux
-     * can hibernate without a test payload line; hib=0 in the payload always
-     * turns it off. Opt-in chips (such as T6041) require hib=1 in the payload.
-     * The layout is still refused later if this chip or this placement cannot
-     * have it. Stage 1 keeps its policy: no layout unless asked.
+     * on T8103 and T8112 when the target device tree declares hibernation
+     * support (apple,wd1-hibernation-backstop on an enabled watchdog node), so
+     * Linux can hibernate without a test payload line; hib=0 in the payload
+     * always turns it off. Opt-in chips (such as T6041) require hib=1 in the
+     * payload. The layout is still refused later if this chip or this placement
+     * cannot have it. Stage 1 keeps its policy: no layout unless asked.
      */
     kboot_request_hibernate_layout_default();
 #endif
@@ -363,17 +363,17 @@ void run_actions(void)
 
 /*
  * Late, on the way out: loading a payload covers the port controllers' settle time. The check
- * leaves every port controller asleep, so wake the USB hosts' ones again, as j873_usb_prep() did.
+ * leaves every port controller asleep, so wake the USB hosts' ones again, as t8152_usb_prep() did.
  */
-static void j873g_debugport_check(void)
+static void t8152_debugport_check(void)
 {
     debugport_check();
 #ifndef STAGE1
-    j873_usb_wake_hpms();
+    t8152_usb_wake_hpms();
 #endif
 }
 
-static void j873g_run_proxy(void)
+static void t8152_run_proxy(void)
 {
     /* Adopt firmware power and USB state. Only the qualified display route
      * may be initialized here; secondary CPUs remain parked for the proxy. */
@@ -382,7 +382,7 @@ static void j873g_run_proxy(void)
     watchdog_init();
     if (smp_init() < 0)
         panic("Unsupported T8152 CPU topology\n");
-    /* Its SPMI port controllers need time in S0 before j873g_debugport_check() reads them. */
+    /* Its SPMI port controllers need time in S0 before t8152_debugport_check() reads them. */
     debugport_powerup();
     /* The DCPEXT0/DPTX_PHY power gates are PMGR2 devices; without this the
      * HDMI phy stays gated and the first register access aborts. */
@@ -396,10 +396,10 @@ static void j873g_run_proxy(void)
 #endif
 #ifndef STAGE1
     /* What the T8152 Linux device trees expect the loader to have done. */
-    j873_usb_prep();
-    j873_n1_power();
-    j873_sdreader_power();
-    j873_pcie_prep();
+    t8152_usb_prep();
+    t8152_n1_power();
+    t8152_sdreader_power();
+    t8152_pcie_prep();
 #endif
     printf("Initialization complete.\n");
 
@@ -412,7 +412,7 @@ static void j873g_run_proxy(void)
         printf("Checking for payloads...\n");
         if (payload_run() == 0) {
             printf("Valid payload found\n");
-            j873g_debugport_check();
+            t8152_debugport_check();
             return;
         }
         printf("No valid payload found\n");
@@ -423,7 +423,7 @@ static void j873g_run_proxy(void)
         mdelay(10000);
         flush_and_reboot();
     }
-    j873g_debugport_check();
+    t8152_debugport_check();
     /* A failed trial with no host should return to the configured image before WD2 fires. */
     if (!proxy_request && aura_trial_enabled())
         proxy_fallback("no payload could be started");
@@ -444,7 +444,7 @@ void aura_main(void)
     heapblock_init();
 
     if (chip_id == T8152) {
-        j873g_run_proxy();
+        t8152_run_proxy();
         goto next_stage;
     }
 

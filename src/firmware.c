@@ -224,6 +224,9 @@ const struct fw_version_info fw_versions[NUM_FW_VERSIONS] = {
     // follow the beta rows above (N.M beta = {N, M-1, 98, k}, as 26.3 beta = {26, 2, 98, 1}); the
     // beta index k = 1 is assumed, the iBoot string does not say which beta it is.
     [V27_3B]     = {V27_3B,     "27.3 beta",   {27, 2, 98, 1}, 4, "mBoot-20457.60.65.0.1"},
+    // macOS 27.4 dev beta 1 (26D5036g), read from a Mac16,8 (J614s, M4 Pro): system and OS iBoot
+    // alike. Follows the beta row numbering above (N.M beta = {N, M-1, 98, k}).
+    [V27_4B1]    = {V27_4B1,    "27.4 beta",   {27, 3, 98, 1}, 4, "mBoot-20457.80.49.0.1"},
     // clang-format on
 };
 
@@ -289,6 +292,18 @@ static void detect_firmware(struct fw_version_info *info, const char *ver)
     *info = fw_versions[V_UNKNOWN];
     strncpy(info->iboot, ver, sizeof(info->iboot) - 1);
     info->iboot[sizeof(info->iboot) - 1] = '\0';
+}
+
+/* A J715 can run a 27.2 stub with the Main firmware build from macOS 27.3
+ * (26C60). This is a console hint only. The system version exposed in /chosen
+ * gates stub upgrades, and fw_versions also selects OS coprocessor firmware. */
+static const char *system_firmware_hint(const char *ver, u32 len)
+{
+    static const char main_27_3[] = "mBoot-20457.61.4";
+    if (system_firmware.version == V_UNKNOWN && len == sizeof(main_27_3) &&
+        !memcmp(ver, main_27_3, sizeof(main_27_3)))
+        return " - system build matches macOS 27.3 (26C60)";
+    return "";
 }
 
 bool firmware_iboot_in_range(u32 min[IBOOT_VER_COMP], u32 max[IBOOT_VER_COMP],
@@ -718,7 +733,8 @@ int firmware_init(void)
     p = adt_getprop(adt, node, "system-firmware-version", &len);
     if (p && len && p[len - 1] == 0) {
         detect_firmware(&system_firmware, p);
-        printf("System FW version: %s (%s)\n", system_firmware.string, system_firmware.iboot);
+        printf("System FW version: %s (%s)%s\n", system_firmware.string, system_firmware.iboot,
+               system_firmware_hint(p, len));
     } else {
         printf("ADT: failed to find system-firmware-version\n");
         system_firmware = fw_versions[V_UNKNOWN];

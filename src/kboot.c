@@ -1210,7 +1210,7 @@ static int dt_check_trial_esp(void)
 
 /*
  * Hibernation layout (T6040 and T8142 default in ESP Stage 2; T8103 and T8112 target-DT gated in
- * ESP Stage 2; T6041 opt-in in ESP Stage 2 via config line hib=1).
+ * ESP Stage 2; T6041 and T8132 opt-in in ESP Stage 2 via config line hib=1).
  *
  * A hibernation image restores every page Linux saved to the frame it came from, so the boot that
  * resumes it must give Linux the same RAM and keep the same ranges from it. Without hib=1 they
@@ -1238,6 +1238,11 @@ static int dt_check_trial_esp(void)
  * the staged Stage 2, then this stage's heap, follow: on the J616s EL2 boots this stage's heap was
  * 241 MiB above the object when the tree was allocated, so at most 289 MiB above the start for the
  * highest object. The T6040 slot leaves 31 MiB above that.
+ *
+ * T8132 uses the T6040 slot and span. On the J713 (24 GiB) RAM starts at 0x10002780000, so lo is
+ * 0x10004000000 as on the J616s. ADT carveout region-id-45 spans [lo, lo + 512 MiB) and
+ * region-id-46 starts at its end, 64 MiB above the kept range. It stays opt-in until an image has
+ * been restored on one.
  *
  * On T8103 (M1) and T8112 (M2), there is no CTXR execute window or padded Stage 1: iBoot's low
  * carveouts end below phys_base (~0x802078000 on T8103, ~0x801fbc000 on T8112), and Stage 1, SEPFW,
@@ -1287,7 +1292,7 @@ static u64 hib_window_base, hib_window_end;
 static bool hib_chip_uses_ctxr_window(void)
 {
 #ifdef ESP_STAGE2
-    if (chip_id == T6041)
+    if (chip_id == T6041 || chip_id == T8132)
         return true;
 #endif
     return chip_id == T6040 || chip_id == T8142;
@@ -1308,9 +1313,9 @@ void kboot_request_hibernate_layout(bool on)
     hib_requested = on;
     hib_explicit = true;
     /*
-     * Only CTXR-confined chips with a known fixed layout (T6040 and T8142, plus opt-in T6041 in
-     * ESP Stage 2) ask ctxr_exec.c for the fixed window; T8103 and T8112 have no CTXR exec window
-     * and other chips keep the window they always had.
+     * Only CTXR-confined chips with a known fixed layout (T6040 and T8142, plus opt-in T6041
+     * and T8132 in ESP Stage 2) ask ctxr_exec.c for the fixed window; T8103 and T8112 have no CTXR
+     * exec window and other chips keep the window they always had.
      */
     ctxr_exec_request_fixed_window(on && hib_chip_uses_ctxr_window());
 }
@@ -1530,7 +1535,7 @@ static const char *hib_layout_refused(u64 *slot, u64 *end, u64 *window, u64 *win
 
     if (!hib_chip_supported())
 #ifdef ESP_STAGE2
-        return "the fixed layout is only known for T6040, T6041, T8103, T8112, and T8142";
+        return "the fixed layout is only known for T6040, T6041, T8103, T8112, T8132, and T8142";
 #else
         return "the fixed layout is only known for T6040, T8103, T8112, and T8142";
 #endif
@@ -15233,7 +15238,9 @@ static int dt_setup_mtd_phram(void)
 /*
  * The second display (J873g HDMI on DCPEXT0 next to USB-C) becomes a second
  * simple-framebuffer at the root: Linux creates a device only for the first
- * simple-framebuffer child of /chosen.
+ * simple-framebuffer child of /chosen. U-Boot scans the root first and would
+ * put its console and the boot menu on the second display alone, so name the
+ * main one.
  */
 static int dt_set_fb2_t8152(void)
 {
@@ -15260,6 +15267,12 @@ static int dt_set_fb2_t8152(void)
         fdt_setprop_u32(dt, node, "stride", v->stride) ||
         fdt_setprop_string(dt, node, "format", "x8r8g8b8"))
         bail("FDT: couldn't describe %s\n", name);
+
+    char main_fb[48];
+    snprintf(main_fb, sizeof(main_fb), "/chosen/framebuffer@%lx", cur_boot_args.video.base);
+    int aliases = fdt_path_offset(dt, "/aliases");
+    if (aliases < 0 || fdt_setprop_string(dt, aliases, "video0", main_fb))
+        printf("FDT: couldn't name %s the main display\n", main_fb);
 
     printf("FDT: %s %lux%lu\n", name, v->width, v->height);
     return 0;
@@ -15342,13 +15355,13 @@ static int dt_set_display_t8152(void)
 
     /*
      * Publish apple,afk-active-endpoints = <0> on the main DCP (and on dcpext0
-     * when aura drove a second display) so apple_dcpib knows this loader ran
+     * when aura left it running) so apple_dcpib knows this loader ran
      * the T8152 AFK hand-off; dt_set_live_afk_t8152() overwrites it if any
      * endpoint stayed running.
      */
     static const char *const handoff_paths[] = {"/arm-io/dcp", "/arm-io/dcpext0"};
     for (size_t i = 0; i < ARRAY_SIZE(handoff_paths); i++) {
-        if (i == 1 && !display_second_attempted())
+        if (i == 1 && display_dcpext0_handoff_state() != 1)
             continue;
         u64 coproc;
         if (adt_path_offset_trace(adt, handoff_paths[i], trace) < 0 ||
@@ -15424,13 +15437,14 @@ static int dt_set_dcpext_t8152_one(unsigned int n)
 }
 
 /*
- * J873g DCPEXT0 and DCPEXT1 that aura did not start: iBoot loaded their firmware
- * and left the coprocessor running, waiting for the RTKit wake, with no AFK
- * endpoint started. apple_dcpib wakes such a controller for a USB-C display
- * once its firmware is reserved and the node carries apple,rtkit-wake and
- * apple,afk-active-endpoints. Only a controller found in that state gets them;
- * a promise left in the tree is withdrawn first. Read only: the coprocessor is
- * read only after its PSD service reads powered, as a read while gated hangs.
+ * J873g DCPEXT0 and DCPEXT1 that aura did not start, or quiesced after a failed
+ * start: iBoot loaded their firmware and left the coprocessor running. It waits
+ * for the RTKit wake, with no AFK endpoint started. apple_dcpib wakes such a
+ * controller for a USB-C display once its firmware is reserved and the node
+ * carries apple,rtkit-wake and apple,afk-active-endpoints. Only a controller
+ * found in that state gets them; a promise left in the tree is withdrawn first.
+ * Read only: the coprocessor is read only after its PSD service reads powered,
+ * as a read while gated hangs.
  */
 static void dt_set_dcpext_t8152(void)
 {
@@ -15459,7 +15473,7 @@ static void dt_set_dcpext_t8152(void)
          * endpoints. Publishing or withdrawing it is the display hand-off's
          * job (dt_set_display_t8152() runs first), so it is not touched here.
          */
-        if (n == 0 && display_second_attempted()) {
+        if (n == 0 && display_dcpext0_handoff_state() == 1) {
             printf("FDT: dcpext0 was started by aura; no RTKit wake handoff\n");
             continue;
         }
@@ -15817,7 +15831,8 @@ static int kboot_boot_t8152(void *kernel)
     }
     if (kboot_move_to_exec_window(&kernel))
         return -1;
-    t8152_usb_prep_host0();
+    if (t8152_usb_handoff(dt))
+        printf("t8152: USB handoff incomplete, see above; booting on\n");
     printf("Preparing to boot kernel at %p with fdt at %p\n", kernel, dt);
     next_stage.entry = kernel;
     next_stage.args[0] = (u64)dt;

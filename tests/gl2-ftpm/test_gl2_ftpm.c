@@ -129,8 +129,8 @@ static void test_storage_boundary(struct gl2_ftpm_state *st, struct gl2_ftpm_mai
 
 	memset(pt, 0x5c, 64);
 	memset(mb->cmd_buf, 0xa5, sizeof(mb->cmd_buf));
-	/* No key-bearing export or import, including repeated or modified blobs. */
-	assert(gl2_ftpm_dispatch((uintptr_t)carveout, 7, 0, 0, 0) == -38);
+	/* Standalone monitor (non-FULL) refuses NV export (-EOPNOTSUPP) and unknown ops (-ENOSYS). */
+	assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_EXPORT_NV, 0, 0, 0) == -95);
 	for (int i = 0; i < 3; i++) {
 		mb->cmd_buf[64] ^= i == 2;
 		assert(gl2_ftpm_dispatch((uintptr_t)carveout, 8, 688, 0, 0) == -38);
@@ -354,6 +354,13 @@ static void test_objects(struct gl2_ftpm_state *st, struct gl2_ftpm_ro_view *ro,
 		/* Duplicate persist to occupied slot must fail with NV_DEFINED */
 		rlen = submit_wire(mb, cmd, p);
 		assert(ftpm_get_be32(mb->resp_buf + 6) == TPM2_RC_NV_DEFINED);
+
+		/* Persistent handle outside 0x81000000..0x81000003 must fail with TPM2_RC_HANDLE */
+		ftpm_put_be32(cmd + p - 4, 0x81000004U);
+		assert(submit_tpm2(mb, cmd, p, NULL, NULL) == TPM2_RC_HANDLE);
+		ftpm_put_be32(cmd + p - 4, 0x81FFFFFFU);
+		assert(submit_tpm2(mb, cmd, p, NULL, NULL) == TPM2_RC_HANDLE);
+		ftpm_put_be32(cmd + p - 4, ph);
 
 		/* FlushContext on persistent handle must fail (not transient) */
 		uint8_t flush_ph[14];
@@ -1081,6 +1088,50 @@ int main(int argc, char **argv)
 		assert(gl2_ftpm_dispatch((uintptr_t)carveout, GL2_FTPM_OP_PING, 0, 0, 0) ==
 		       (int64_t)GL2_FTPM_PING_MAGIC);
 		ftpm_host_sprr_config = 1ULL;
+	}
+
+	/*
+	 * 14. Hibernation state save/restore clears volatile sessions[] while
+	 *     preserving loaded and persistent TPM objects across cold S4 resume.
+	 */
+	{
+		uint8_t saved_ext[FTPM_HIB_EXT_LEN];
+		struct gl2_ftpm_obj expect_obj0;
+		struct gl2_ftpm_persist expect_p0;
+
+		memset(st->hib_key, 0x73, sizeof(st->hib_key));
+		st->objects[0].kind = FTPM_KIND_SEALED;
+		st->objects[0].secret_len = 16;
+		memset(st->objects[0].secret, 0x42, 16);
+		st->persist[0].used = 1U;
+		st->persist[0].handle = GL2_FTPM_PERSIST_BASE;
+		st->persist[0].obj = st->objects[0];
+		expect_obj0 = st->objects[0];
+		expect_p0 = st->persist[0];
+
+		st->sessions[0].type = FTPM_SESS_POLICY;
+		st->sessions[0].bound = FTPM_POL_ACTIVE | FTPM_POL_PCR;
+		st->sessions[0].pcr_gen = ro->pcr_gen;
+		memset(st->sessions[0].digest, 0xAB, 32);
+
+		ftpm_hib_state_crypt(st, false);
+		memcpy(saved_ext, st->scratch_resp, FTPM_HIB_EXT_LEN);
+
+		/* Simulate resuming boot with fresh empty objects/persist and changed PCRs */
+		memset(st->objects, 0, sizeof(st->objects));
+		memset(st->persist, 0, sizeof(st->persist));
+		ro->pcr_gen += 5U;
+		memcpy(st->scratch_resp, saved_ext, FTPM_HIB_EXT_LEN);
+		ftpm_hib_state_crypt(st, true);
+
+		for (size_t i = 0; i < GL2_FTPM_MAX_SESSIONS; i++) {
+			assert(st->sessions[i].type == 0);
+			assert(st->sessions[i].bound == 0);
+		}
+		assert(memcmp(&st->objects[0], &expect_obj0, sizeof(expect_obj0)) == 0);
+		assert(memcmp(&st->persist[0], &expect_p0, sizeof(expect_p0)) == 0);
+		memset(st->objects, 0, sizeof(st->objects));
+		memset(st->persist, 0, sizeof(st->persist));
 	}
 
 #ifdef HAVE_TSS2

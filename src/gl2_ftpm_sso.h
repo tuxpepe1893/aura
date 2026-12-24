@@ -146,13 +146,11 @@ static struct gl2_ftpm_obj *ftpm_find_transient_obj(struct gl2_ftpm_state *st, u
 
 static struct gl2_ftpm_persist *ftpm_find_persist(struct gl2_ftpm_state *st, uint32_t h)
 {
-	if ((h & 0xff000000U) != GL2_FTPM_PERSIST_BASE)
+	uint32_t i = h - GL2_FTPM_PERSIST_BASE;
+
+	if (i >= GL2_FTPM_MAX_PERSIST)
 		return NULL;
-	for (uint32_t i = 0; i < GL2_FTPM_MAX_PERSIST; i++) {
-		if (st->persist[i].used && st->persist[i].handle == h)
-			return &st->persist[i];
-	}
-	return NULL;
+	return (st->persist[i].used && st->persist[i].handle == h) ? &st->persist[i] : NULL;
 }
 
 static struct gl2_ftpm_obj *ftpm_find_obj(struct gl2_ftpm_state *st, uint32_t h)
@@ -187,7 +185,7 @@ static uint32_t ftpm_session_live_handle(const struct gl2_ftpm_state *st, uint32
 		TPM2_HMAC_BASE : TPM2_POLICY_BASE) + idx;
 }
 
-static int ftpm_reply_nosess(uint8_t *resp, uint32_t end)
+static GL2_VCAVE(1) int ftpm_reply_nosess(uint8_t *resp, uint32_t end)
 {
 	ftpm_put_be16(resp, TPM2_ST_NO_SESSIONS);
 	ftpm_put_be32(resp + 2, end);
@@ -220,7 +218,7 @@ static int ftpm_pad_be32(const uint8_t *in, uint16_t len, uint8_t out[32])
 	return 1;
 }
 
-static void ftpm_compute_name(const uint8_t *pub, size_t pub_len, uint8_t name_out[34])
+static GL2_VCAVE(12) void ftpm_compute_name(const uint8_t *pub, size_t pub_len, uint8_t name_out[34])
 {
 	name_out[0] = 0x00;
 	name_out[1] = 0x0b; /* TPM2_ALG_SHA256 */
@@ -241,6 +239,12 @@ static int ftpm_parse_pub(const uint8_t *pub, uint16_t len, int populated,
 
 	uint16_t type = ftpm_get_be16(pub);
 	uint32_t raw_attrs = ftpm_get_be32(pub + 4);
+	/*
+	 * Note: GL2 fTPM has no persistent dictionary-attack lockout counter,
+	 * so TPMA_OBJ_NO_DA is accepted for template compatibility without
+	 * rate-limiting failed password guesses; callers requiring brute-force
+	 * resistance must use high-entropy auth values or PCR/policy binding.
+	 */
 	uint32_t attrs = raw_attrs & ~TPMA_OBJ_NO_DA;
 	uint16_t ap_len = ftpm_get_be16(pub + 8);
 
@@ -356,7 +360,7 @@ static uint8_t ftpm_kind(const struct gl2_ftpm_obj *obj)
 	return info.kind;
 }
 
-static void ftpm_qualified_name(const struct gl2_ftpm_obj *obj, uint8_t qn[34])
+static GL2_VCAVE(15) void ftpm_qualified_name(const struct gl2_ftpm_obj *obj, uint8_t qn[34])
 {
 	uint8_t input[68];
 	uint32_t len = obj->kind == FTPM_KIND_PRIMARY ? 4 : 34;
@@ -514,7 +518,7 @@ ftpm_ticket_mac(const struct gl2_ftpm_state *st, const char *label, size_t label
 	ftpm_zero(proof, sizeof(proof));
 }
 
-static __attribute__((noinline)) uint32_t
+static GL2_VCAVE(16) uint32_t
 ftpm_put_2b(uint8_t *dst, const void *src, uint16_t len)
 {
 	ftpm_put_be16(dst, len);
@@ -547,7 +551,7 @@ ftpm_put_attest_hdr(const struct gl2_ftpm_state *st, uint8_t *t, uint16_t type,
 	return pos;
 }
 
-static __attribute__((noinline)) uint32_t
+static GL2_VCAVE(6) uint32_t
 ftpm_put_ecc_point(uint8_t *dst, const uint8_t x[32], const uint8_t y[32])
 {
 	ftpm_put_be16(dst, 68);
@@ -605,7 +609,8 @@ ftpm_verify_auth(struct gl2_ftpm_state *st,
 		 struct ftpm_auth_req *req,
 		 uint32_t cc,
 		 const uint8_t cphash[32],
-		 const struct gl2_ftpm_obj *obj)
+		 const struct gl2_ftpm_obj *obj,
+		 int require_cc)
 {
 	struct ftpm_pub_info info;
 	int user_with_auth = 1;
@@ -654,6 +659,8 @@ ftpm_verify_auth(struct gl2_ftpm_state *st,
 				return TPM2_RC_PCR_CHANGED;
 			if (!obj || info.policy_len != 32 ||
 			    !ftpm_ct_eq(s->digest, info.policy, 32))
+				return TPM2_RC_POLICY_FAIL;
+			if (require_cc && !s->cmd_code)
 				return TPM2_RC_POLICY_FAIL;
 			if (s->cmd_code && s->cmd_code != cc)
 				return TPM2_RC_POLICY_CC;
@@ -735,7 +742,8 @@ ftpm_auth_single(struct gl2_ftpm_state *st, const struct gl2_ftpm_ro_view *ro,
 	}
 	ftpm_compute_cphash(cc, hname, hname_len, name1, name1 ? 34 : 0,
 			    r->p, r->left, cphash);
-	return ftpm_verify_auth(st, ro, auth, cc, cphash, obj);
+	return ftpm_verify_auth(st, ro, auth, cc, cphash, obj,
+				cc == TPM2_CC_OBJECT_CHANGE_AUTH);
 }
 
 static __attribute__((noinline)) int
@@ -1345,9 +1353,14 @@ ftpm_tpm2_certify(struct gl2_ftpm_state *st, const struct gl2_ftpm_ro_view *ro,
 	ftpm_compute_cphash(TPM2_CC_CERTIFY, oname, 34, sname, 34,
 			    r.p, r.left, cphash);
 
-	if ((erc = ftpm_verify_auth(st, ro, &auth_obj, TPM2_CC_CERTIFY, cphash, obj)) ||
-	    (erc = ftpm_verify_auth(st, ro, &auth_sign, TPM2_CC_CERTIFY, cphash, signer)))
+	if ((erc = ftpm_verify_auth(st, ro, &auth_obj, TPM2_CC_CERTIFY, cphash, obj, 1)) ||
+	    (erc = ftpm_verify_auth(st, ro, &auth_sign, TPM2_CC_CERTIFY, cphash, signer, 0)))
 		goto err;
+	if (auth_obj.sess && auth_obj.sess == auth_sign.sess &&
+	    auth_obj.sess->type == FTPM_SESS_POLICY) {
+		erc = TPM2_RC_POLICY_FAIL;
+		goto err;
+	}
 
 	uint16_t qlen;
 	const uint8_t *qdata = ftpm_take_2b(&r, &qlen);
@@ -1669,7 +1682,7 @@ ftpm_tpm2_unseal(struct gl2_ftpm_state *st, const struct gl2_ftpm_ro_view *ro,
  * reference, never a serialized policy digest or PCR generation. Object
  * contexts can be reloaded repeatedly but confer no policy authorization.
  */
-static void ftpm_session_mac(struct gl2_ftpm_state *st, const uint8_t *header, uint8_t mac[32])
+static GL2_VCAVE(7) void ftpm_session_mac(struct gl2_ftpm_state *st, const uint8_t *header, uint8_t mac[32])
 {
 	ftpm_ticket_mac(st, "GL2-SESSION-1", 13, header, FTPM_CTX_HEADER, mac);
 }
@@ -1761,32 +1774,23 @@ ftpm_tpm2_evict_control(struct gl2_ftpm_state *st, const struct gl2_ftpm_ro_view
 
 	uint32_t ph = ftpm_get_be32(r.p);
 
-	if ((ph & 0xff000000U) != GL2_FTPM_PERSIST_BASE || ph >= 0x81800000U) {
+	if (ph < GL2_FTPM_PERSIST_BASE ||
+	    ph >= GL2_FTPM_PERSIST_BASE + GL2_FTPM_MAX_PERSIST) {
 		erc = TPM2_RC_HANDLE;
 		goto err;
 	}
 
-	struct gl2_ftpm_persist *slot = ftpm_find_persist(st, ph);
+	struct gl2_ftpm_persist *slot = &st->persist[ph - GL2_FTPM_PERSIST_BASE];
 
 	if ((obj_h & 0xff000000U) == GL2_FTPM_PERSIST_BASE) {
-		if (obj_h != ph || !slot) {
+		if (obj_h != ph || !slot->used || slot->handle != ph) {
 			erc = TPM2_RC_HANDLE;
 			goto err;
 		}
 		ftpm_zero(slot, sizeof(*slot));
 	} else {
-		if (slot) {
+		if (slot->used) {
 			erc = TPM2_RC_NV_DEFINED;
-			goto err;
-		}
-		for (uint32_t i = 0; i < GL2_FTPM_MAX_PERSIST; i++) {
-			if (!st->persist[i].used) {
-				slot = &st->persist[i];
-				break;
-			}
-		}
-		if (!slot) {
-			erc = TPM2_RC_NV_SPACE;
 			goto err;
 		}
 		slot->handle = ph;

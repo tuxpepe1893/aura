@@ -162,6 +162,7 @@
 #define GL2_PT_FEAT_GXF_STICKY_LOCK	(_GL2_PT_ULL(1) << 31) /* Sticky GXF lock (0x29) armed unconditionally */
 #define GL2_PT_FEAT_SEP_MBOX		(_GL2_PT_ULL(1) << 32) /* Mediated SEP ASC mailbox TX (GL2_PT_OP_SEP_MBOX_SEND) */
 #define GL2_PT_FEAT_FTPM_NV		(_GL2_PT_ULL(1) << 33) /* UID1-sealed fTPM persistent-handle NV export/load */
+#define GL2_PT_FEAT_DIAG_NO_EAGAIN	(_GL2_PT_ULL(1) << 34) /* Benign -EAGAIN retries excluded from last_err_seq */
 
 /* Capability selectors passed in x1 to GL2_PT_OP_GET_CAPS */
 #define GL2_PT_CAP_MAX_BATCH		_GL2_PT_ULL(0)  /* Maximum entries per WRITE_BATCH */

@@ -2463,6 +2463,23 @@ GL2_UNITY_HELPER void gl2_pt_crash_record_write(struct gl2_pt_crash_record *rec,
 	__atomic_store_n(&rec->magic, GL2_PT_CRASH_MAGIC, __ATOMIC_RELEASE);
 }
 
+static inline bool gl2_pt_diag_is_benign_eagain(uint64_t op, int64_t rc)
+{
+	if (rc != GL2_PT_ERR_AGAIN)
+		return false;
+	switch (op) {
+	case GL2_PT_OP_CMPXCHG_ENTRY:
+	case GL2_PT_OP_PARK:
+	case GL2_PT_OP_DART_WRITE_ENTRY:
+	case GL2_PT_OP_DART_CMPXCHG_ENTRY:
+	case GL2_PT_OP_DART_WRITE_RANGE:
+	case GL2_PT_OP_DART_WRITE_MMIO32:
+		return true;
+	default:
+		return false;
+	}
+}
+
 GL2_UNITY_HELPER void gl2_pt_diag_record(struct gl2_pt_diag_view *diag, uint32_t cpu_id,
 			uint64_t op, uint64_t arg0, uint64_t arg1, int64_t rc)
 {
@@ -2486,7 +2503,8 @@ GL2_UNITY_HELPER void gl2_pt_diag_record(struct gl2_pt_diag_view *diag, uint32_t
 			 __atomic_load_n(&c->total_calls, __ATOMIC_RELAXED) + 1ULL,
 			 __ATOMIC_RELAXED);
 
-	if (rc < 0 && op != GL2_PT_OP_GET_LAST_ERR) {
+	if (rc < 0 && op != GL2_PT_OP_GET_LAST_ERR &&
+	    !gl2_pt_diag_is_benign_eagain(op, rc)) {
 		__atomic_store_n(&c->last_err, rc, __ATOMIC_RELAXED);
 		__atomic_store_n(&c->last_err_op, op, __ATOMIC_RELAXED);
 		__atomic_store_n(&c->last_err_arg0, arg0, __ATOMIC_RELAXED);
@@ -2930,7 +2948,8 @@ GL2_UNITY_HELPER int64_t gl2_pt_version(const struct gl2_pt_state *pt, uint64_t 
 		       GL2_PT_FEAT_CPU_LIFECYCLE | GL2_PT_FEAT_HCRX |
 		       GL2_PT_FEAT_ALT_GRANULES | GL2_PT_FEAT_AT_EXEC |
 		       GL2_PT_FEAT_REGS_MODE | GL2_PT_FEAT_DIAG | GL2_PT_FEAT_CRASH_REC |
-		       GL2_PT_FEAT_GUEST_VBAR | GL2_PT_FEAT_GXF_STICKY_LOCK;
+		       GL2_PT_FEAT_GUEST_VBAR | GL2_PT_FEAT_GXF_STICKY_LOCK |
+		       GL2_PT_FEAT_DIAG_NO_EAGAIN;
 		feat |= (hw_features & (GL2_PT_FEAT_LOCKED_EL1 |
 					GL2_PT_FEAT_LOCKED_EL0));
 	} else {
@@ -2944,7 +2963,7 @@ GL2_UNITY_HELPER int64_t gl2_pt_version(const struct gl2_pt_state *pt, uint64_t 
 		       GL2_PT_FEAT_PATCH_EXEC | GL2_PT_FEAT_ADOPT_DIAG |
 		       GL2_PT_FEAT_GUEST_VBAR | GL2_PT_FEAT_DMA_NVMMU |
 		       GL2_PT_FEAT_DMA_GPU_UAT | GL2_PT_FEAT_PRE_ADOPT_WRITE |
-		       GL2_PT_FEAT_GXF_STICKY_LOCK;
+		       GL2_PT_FEAT_GXF_STICKY_LOCK | GL2_PT_FEAT_DIAG_NO_EAGAIN;
 		if (pt && pt->magic == GL2_PT_STATE_MAGIC) {
 			if (pt->boot.mon_hib_ttbr1_pa != 0ULL &&
 			    (!__atomic_load_n(&pt->active, __ATOMIC_ACQUIRE) ||

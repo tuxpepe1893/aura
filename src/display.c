@@ -134,6 +134,8 @@ int display_dcpext0_handoff_state(void)
 /* Framebuffer size display_start_dcp maps instead of /vram (the first
  * display's memory) when bringing up the second display. */
 static u64 display_fb_override_size;
+/* display_configure() runs for the second display, with the first one lit. */
+static bool display_second;
 /* "max" mode config: the largest of the sink's own modes, without the
  * boot-console preference for modes up to 1920x1200 or for ones that fit the
  * current framebuffer. */
@@ -266,8 +268,11 @@ static void display_choose_timing_mode(dcp_timing_mode_t *modes, int cnt, dcp_ti
         if (want && want->valid) {
             COMPARE(modes[i].width == want->width && modes[i].height == want->height,
                     best->width == want->width && best->height == want->height);
-            COMPARE(-abs((long)modes[i].fps - (long)want->fps),
-                    -abs((long)best->fps - (long)want->fps));
+            /* Without a wanted rate, the rules below choose it. */
+            if (want->fps) {
+                COMPARE(-abs((long)modes[i].fps - (long)want->fps),
+                        -abs((long)best->fps - (long)want->fps));
+            }
         } else if (!display_mode_max) {
             COMPARE(display_mode_fb_size(&modes[i]) <= fb_size,
                     display_mode_fb_size(best) <= fb_size);
@@ -726,6 +731,24 @@ static int display_service_dcp(u32 usec)
     return 0;
 }
 
+/* Service the firmware until it reports a sink with modes: false if there is none after 8 s. */
+static bool display_wait_sink(void)
+{
+    int timing_cnt = 0, color_cnt = 0;
+    u64 start = get_ticks(), deadline = timeout_calculate(8000000);
+
+    do {
+        /* Not more often: a query's round trip interrupts the link training. */
+        if (display_service_dcp(100000) < 0)
+            return false;
+        if (dcp_ib_get_hpd(iboot, &timing_cnt, &color_cnt) == 1 && timing_cnt && color_cnt) {
+            printf("display: sink after %ld ms\n", ticks_to_msecs(get_ticks() - start));
+            return true;
+        }
+    } while (get_ticks() < deadline);
+    return false;
+}
+
 int display_configure(const char *config)
 {
     dcp_timing_mode_t want;
@@ -757,7 +780,7 @@ int display_configure(const char *config)
              * the connector's 5 V was on before this stage), the firmware will not find a
              * display however long it is asked, so tell it the truth and skip the status wait.
              * A pin that cannot tell yet keeps the old report (HPD asserted) and the wait. */
-            int level = dcp_hdmi_hpd_level(dcp);
+            int level = dcp_hdmi_hpd_level(dcp, !display_second);
 
             if (dcp_dptx_hpd(dcp->dptx_ep, 0, level != 0))
                 printf("display: telling the dptx-port about HPD failed\n");
@@ -805,6 +828,12 @@ int display_configure(const char *config)
             printf("display: failed to service DCP during status wait\n");
             return 0;
         }
+        /* The M6's HDMI converter needs the firmware's help while it trains an FRL link
+         * (HDMI 2.1), and its requests do not show on the HPD line. Without them every training
+         * fails, and the modes come only after 6 s, for TMDS. */
+        if (chip_id == T8152 && display_is_dptx && dcp->dp2hdmi &&
+            !(retries % (100 / DISPLAY_STATUS_DELAY)))
+            dcp_dptx_sink_irq(dcp->dptx_ep, 0);
 #else
         if (retries < DISPLAY_STATUS_RETRIES(display_is_dptx))
             mdelay(DISPLAY_STATUS_DELAY);
@@ -1028,7 +1057,11 @@ static int display_init_t8152_hdmi(const display_config_t *cfg)
     printf("display: trying HDMI (dptx-phy via %s)\n", cfg->dcp);
     t8152_config = cfg;
 
-    int ret = display_configure(NULL);
+    /* The sink's largest mode, as with a USB-C monitor. The default prefers modes up to 1920x1200,
+     * and of its own a 4K TV may list only 640x480 there. */
+    int ret = display_configure("max");
+    if (ret < 0 && dcp)
+        ret = display_configure(NULL);
 
     if (ret <= 0) {
         printf("display: HDMI initialization failed\n");
@@ -1177,7 +1210,9 @@ int display_configure_second(const char *config)
         display_fb_override_size = size;
     }
     display_swap_state();
+    display_second = true;
     int ret = display_configure(config);
+    display_second = false;
     display_fb_override_size = 0;
     if (ret > 0) {
         display_second_video = cur_boot_args.video;
@@ -1200,6 +1235,11 @@ int display_configure_second(const char *config)
     return ret;
 }
 
+#ifdef STAGE1
+/* No next stage started, so this one has to show why (display_init_last_stage()). */
+static bool display_last_stage;
+#endif
+
 static int display_init_t8152(void)
 {
     /* A real firmware framebuffer already has a working transport. Adopt it
@@ -1214,6 +1254,15 @@ static int display_init_t8152(void)
 
 #ifdef NO_DISPLAY
     return 0;
+#endif
+
+#ifdef STAGE1
+    /* The ESP stage brings the displays up. Of those lit here it could adopt only the first, so a
+     * second one would get no boot menu, and it would not know that DCPEXT0 runs. */
+    if (!display_last_stage) {
+        printf("display: left to the next stage\n");
+        return 0;
+    }
 #endif
 
     /* Probe J873g's rear USB-C ports (ATC3, ATC1, ATC0) before any PHY writes.
@@ -1242,22 +1291,15 @@ static int display_init_t8152(void)
     if (dcp_connect_dptx(dcp) || dcp_dptx_hpd(dcp->dptx_ep, 0, true))
         goto fail;
 
-    /* Service firmware continuously while the USB-C DP route trains. Host round
-     * trips and idle delays interrupt this exchange. */
-    if (display_service_dcp(8000000) < 0)
-        goto fail;
-    int timing_cnt = 0, color_cnt = 0;
-    if (dcp_ib_get_hpd(iboot, &timing_cnt, &color_cnt) != 1 || !timing_cnt || !color_cnt)
-        goto fail;
-    if (dcp_ib_set_power(iboot, true) < 0 || display_service_dcp(8000000) < 0)
+    /* Service firmware continuously while the USB-C DP route trains. Idle delays
+     * interrupt this exchange. */
+    if (!display_wait_sink() || dcp_ib_set_power(iboot, true) < 0 || !display_wait_sink())
         goto fail;
 
-    if (display_configure("max") > 0 || display_configure("1280x720@60") > 0) {
-        printf("display: trying HDMI as second display (DCPEXT0)\n");
-        if (display_configure_second("max") <= 0)
-            printf("display: no second display\n");
+    /* One display is enough for the boot menu: the OS lights HDMI beside it. A TV in standby
+     * would keep this one waiting for 6.5 s. display2= still asks for both. */
+    if (display_configure("max") > 0 || display_configure("1280x720@60") > 0)
         return 1;
-    }
 
 fail:
     printf("display: USB-C initialization failed, trying HDMI\n");
@@ -1456,6 +1498,15 @@ int display_init(void)
         return 0;
     }
 }
+
+#ifdef STAGE1
+/* T8152: the display bring-up that display_init() leaves to the next stage, when none started. */
+int display_init_last_stage(void)
+{
+    display_last_stage = true;
+    return display_init();
+}
+#endif
 
 /*
  * Hand one T8152 display controller over with its AFK endpoints stopped and RTKit running, while

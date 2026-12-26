@@ -319,7 +319,17 @@ int wdt_arm_trial(void)
 {
     wdt_boot_armed = false;
     wdt_disable();
+#ifdef J715_DISPOSABLE_TRIAL
+    int ret = wdt_arm(WDT_TRIAL_SECONDS);
+#ifdef ESP_STAGE2
+    /* Disposable trial build. Never continue after failed hardware read-back. */
+    if (ret)
+        flush_and_reboot();
+#endif
+    return ret;
+#else /* J715_DISPOSABLE_TRIAL */
     return wdt_arm(WDT_TRIAL_SECONDS);
+#endif /* J715_DISPOSABLE_TRIAL */
 }
 
 /*

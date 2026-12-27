@@ -1190,6 +1190,47 @@ static void dt_set_wdt_reconfig(void)
     }
 }
 
+#if defined(J715_DISPOSABLE_TRIAL) && defined(ESP_STAGE2)
+/* A pre-existing reconfig name makes dt_set_wdt_reconfig() skip that node.
+ * Require the J715 trial handoff to describe exactly the WD2 route the ADT
+ * supplied. Checking the description cannot prove the reset itself.
+ */
+static int dt_check_j715_trial_watchdog(void)
+{
+    const int node = fdt_path_offset(dt, "/soc/watchdog@3882b0000");
+    static const char expected[] = "wdt\0reconfig";
+    u64 primary = 0, route = 0;
+    fdt64_t reg[4];
+    int len;
+
+    if (!aura_trial_enabled() || fdt_node_check_compatible(dt, 0, "apple,j715") ||
+        node < 0 || fdt_node_check_compatible(dt, node, "apple,t8132-wdt") ||
+        fdt_node_check_compatible(dt, node, "apple,t8103-wdt") ||
+        !wdt_simple_reconfig_reg(&primary, &route) || primary != 0x3882b0000ULL ||
+        !route || (route & 3) || (route >= primary && route < primary + 0x30))
+        return -1;
+
+    int parent = fdt_parent_offset(dt, node);
+    if (parent < 0 || fdt_address_cells(dt, parent) != 2 || fdt_size_cells(dt, parent) != 2 ||
+        !fdt_getprop(dt, parent, "ranges", &len) || len != 0 ||
+        !fdt_getprop(dt, node, "u-boot,noautostart", &len) || len != 0)
+        return -1;
+
+    const void *names = fdt_getprop(dt, node, "reg-names", &len);
+    if (!names || len != (int)sizeof(expected) || memcmp(names, expected, sizeof(expected)))
+        return -1;
+    const void *raw = fdt_getprop(dt, node, "reg", &len);
+    if (!raw || len != (int)sizeof(reg))
+        return -1;
+    memcpy(reg, raw, sizeof(reg));
+    if (fdt64_to_cpu(reg[0]) != primary || fdt64_to_cpu(reg[1]) != 0x4000 ||
+        fdt64_to_cpu(reg[2]) != route || fdt64_to_cpu(reg[3]) != 4)
+        return -1;
+    return 0;
+}
+#endif
+
+
 /*
  * An aura-try trial must boot the install its Stage 1 names. U-Boot picks the ESP from
  * /chosen/aurora,efi-system-partition; without it, it takes the first ESP with an EFI loader, which
@@ -16178,6 +16219,10 @@ int kboot_prepare_dt(void *fdt)
 #endif
     dt_set_trial_watchdog();
     dt_set_wdt_reconfig();
+#if defined(J715_DISPOSABLE_TRIAL) && defined(ESP_STAGE2)
+    if (dt_check_j715_trial_watchdog())
+        return -1;
+#endif
     if (dt_check_trial_esp())
         return -1;
     secboot_export_fdt(dt);

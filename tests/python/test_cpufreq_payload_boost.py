@@ -485,7 +485,10 @@ static bool proxy_fallback(const char *why) { (void)why; return false; }
 static int uartproxy_run(void *s) { (void)s; return 0; }
 static void usb_cdc_cleanup(void) {}
 static void exception_shutdown(void) {}
-static void usb_iodev_shutdown(void) {}
+/* The boost test exits from run_actions, before the final handoff. */
+static bool usb_iodev_shutdown(void) { return true; }
+static void gl2_ptmon_note_usb_retained(bool stopped) { (void)stopped; }
+static void gl2_ptmon_mark_handoff(void) {}
 static int kboot_reserve_usb_dma(void) { return 0; }
 static void fb_shutdown(bool r) { (void)r; }
 static void mmu_shutdown(void) {}

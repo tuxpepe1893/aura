@@ -140,7 +140,7 @@ typedef uint64_t u64;
 #define DART_PTE_OFFSET_SHIFT 14
 struct dart_params { int ttbr_count; u64 offset_mask; };
 typedef struct dart_dev {
-    bool locked, keep;
+    bool locked, keep, three_tables;
     const struct dart_params *params;
     u64 *l1[4];
 } dart_dev_t;
@@ -166,6 +166,15 @@ int main(void)
     assert(pages[0] == (u64)heap[0] && pages[1] == (u64)heap[2]);
     assert(pages[2] == (u64)heap[1] && pages[3] == (u64)heap[3]);
     assert(dart_collect_tables(&dart, pages, 3, &n) < 0 && n == 0);
+
+    /* Three-level DARTs also retain the L3 page, with the same capacity checks. */
+    dart.three_tables = true;
+    heap[2][7] = pte(heap[4], params.offset_mask);
+    heap[2][8] = pte(outside, params.offset_mask);
+    assert(dart_collect_tables(&dart, pages, 8, &n) == 0 && n == 5);
+    assert(pages[2] == (u64)heap[4] && pages[3] == (u64)heap[1]);
+    assert(dart_collect_tables(&dart, pages, 2, &n) < 0 && n == 0);
+    dart.three_tables = false;
 
     /* Locked or kept DARTs: their tables are not aura's to reserve. */
     dart.locked = true;
@@ -195,10 +204,10 @@ int main(void)
 
 def test_handoff_reserves_and_boots_on():
     main = (ROOT / "src/main.c").read_text()
-    shutdown = main.index("        usb_iodev_shutdown();\n")
+    shutdown = main.index("        bool usb_stopped = usb_iodev_shutdown();\n")
     display = main.index("display_shutdown(", shutdown)
     step = main[shutdown:display]
-    assert "kboot_reserve_usb_dma()" in step
+    assert step.index("kboot_reserve_usb_dma()") < step.index("gl2_ptmon_note_usb_retained(usb_stopped);")
     assert "flush_and_reboot" not in step and "panic(" not in step and "uartproxy_run" not in step
     reserve = function((ROOT / "src/kboot.c").read_text(), "kboot_reserve_usb_dma")
     # Only the tree kboot_boot() handed over (dt, or its hibernation-slot copy) is edited.

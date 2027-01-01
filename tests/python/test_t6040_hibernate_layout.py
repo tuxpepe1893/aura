@@ -1291,8 +1291,21 @@ def test_hooks_run_where_the_layout_needs_them():
     assert boot.index("kboot_move_to_exec_window(&kernel)") < copy
     assert boot.rindex("smp_has_pending_calls()") < copy < boot.index("next_stage.entry = kernel;")
     assert "next_stage.args[0] = (u64)handoff_dt;" in boot and "next_stage.args[0] = (u64)dt;" not in boot
-    # Nothing else reads or writes the state the block keeps.
+    # The J715 fork also keeps moving ADT pages out of the low-RAM slot and
+    # marks SEP firmware no-map only if it does not overlap the execution window.
+    # Account for exactly those reads before rejecting every other access.
     outside = kboot.replace(hibernation_block(kboot), "")
+    adt = "if (hib_heap_end && adt_pa >= cur_boot_args.phys_base && adt_pa < hib_heap_end) {"
+    sep = 'if (hib_heap_end) {\n        int fw = fdt_path_offset(dt, "/reserved-memory/sep-firmware");'
+    window = ("bool in_win = hib_window_end > hib_window_base &&\n"
+              "                              s < hib_window_end && e > hib_window_base;\n"
+              "                if (s >= cur_boot_args.phys_base && e <= hib_heap_end && !in_win &&\n"
+              '                    fdt_setprop_empty(dt, fw, "no-map"))')
+    assert prepare.index("dt_split_sep_reservations()") < prepare.index(sep) < prepare.index(window)
+    assert outside.index(adt) < outside.index("adt_pa = copy_pa;")
+    for read in (adt, sep, window):
+        assert outside.count(read) == 1
+        outside = outside.replace(read, "")
     for name in ("hib_requested", "hib_explicit", "hib_decided", "hib_dt_base", "hib_heap_base",
                  "hib_window_"):
         assert name not in outside, name

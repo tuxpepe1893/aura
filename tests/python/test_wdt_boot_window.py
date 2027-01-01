@@ -246,7 +246,24 @@ NOOP(gxf_init) NOOP(debugport_powerup) NOOP(debugport_check)
 NOOP(t8152_usb_prep) NOOP(t8152_n1_power)
 NOOP(t8152_sdreader_power) NOOP(t8152_pcie_prep) NOOP(tps6598x_enable_debugusb)
 NOOP(cpufreq_fixup) NOOP(stage1_read_boot_record) NOOP(pmu_clear_panic_counter)
-NOOP(usb_cdc_cleanup) NOOP(exception_shutdown) NOOP(usb_iodev_shutdown)
+NOOP(usb_cdc_cleanup) NOOP(exception_shutdown)
+static unsigned gl2_marks, usb_notes;
+static bool usb_iodev_shutdown(void) { return true; }
+static void gl2_ptmon_note_usb_retained(bool usb_stopped)
+{
+    assert(usb_stopped == (chip_id != T8152));
+    assert(!gl2_marks);
+    ++usb_notes;
+}
+static void gl2_ptmon_mark_handoff(void)
+{
+#ifndef BRINGUP
+    assert(usb_notes == 1);
+#else
+    assert(!usb_notes);
+#endif
+    ++gl2_marks;
+}
 NOOP(stage1_log_flush)
 
 static struct {
@@ -314,10 +331,12 @@ static void entered(u64 a, u64 b, u64 c, u64 d, u64 e)
         /* Firmware left both watchdogs running. */
         regs[WDT_CTL/4] = 4;
         secondary_value = 1;
+        gl2_marks = usb_notes = 0;
         payloads = proxies = 0;
         next_stage.entry = entered;
         if (!setjmp(handoff))
             aura_main();
+        assert(gl2_marks == 1);
         assert(payloads == !proxy && proxies == proxy);
         assert(secondary_value == 0);
     }

@@ -84,17 +84,23 @@ def assemble(tmp_path):
     return obj
 
 
-def ldflags():
+def ldflags(gl2=False):
     make = (REPO / "Makefile").read_text().replace("\\\n", " ")
     flags = re.search(r"^LDFLAGS := (.*)$", make, re.M).group(1).split()
     assert "-pie" in flags
+    # The default build expands this Make variable to the empty string.
+    # A Clang GL2 Stage 2 build without a policy also folds identical code.
+    at = flags.index("$(GL2_LOADER_LDFLAGS)")
+    extra = re.search(r"^GL2_LOADER_LDFLAGS := (.*)$", make, re.M).group(1).split()
+    assert extra == ["--icf=safe"]
+    flags[at:at + 1] = extra if gl2 else []
     return flags
 
 
-def layout(tmp_path, linker, script, name):
+def layout(tmp_path, linker, script, name, gl2=False):
     obj = assemble(tmp_path)
     elf = tmp_path / f"{name}.elf"
-    result = subprocess.run([linker, "-T", str(script), *ldflags(), "-o", str(elf), str(obj)],
+    result = subprocess.run([linker, "-T", str(script), *ldflags(gl2), "-o", str(elf), str(obj)],
                             cwd=REPO, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     sym = {}
@@ -124,12 +130,12 @@ def layout(tmp_path, linker, script, name):
 
 @pytest.mark.skipif(not (NM and READELF and OBJCOPY), reason="needs nm, readelf and objcopy")
 @pytest.mark.parametrize("script", ["aura-raw.ld", "aura.ld"])
-@pytest.mark.parametrize("kind", ["gnu", "lld"])
+@pytest.mark.parametrize("kind", ["gnu", "lld", "lld-gl2"])
 def test_rela_init_stays_inside_rela_dyn_padding(tmp_path, kind, script):
-    linker = LINKERS[kind]
+    linker = LINKERS[kind.removesuffix("-gl2")]
     if not linker:
         pytest.skip(f"no {kind} AArch64 linker")
-    sym, end, types, warnings = layout(tmp_path, linker, REPO / script, "fixed")
+    sym, end, types, warnings = layout(tmp_path, linker, REPO / script, "fixed", gl2=kind == "lld-gl2")
     assert "orphan" not in warnings, warnings
     assert types and all(t == R_AARCH64_RELATIVE for t in types), types
     step = sym.get("_layout_step", 0x10000)

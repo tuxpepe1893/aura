@@ -708,7 +708,7 @@ int rvbar(void) { return request_cpu(P_READ64, 0); }
     obj = tmp_path / "requests.o"
     # GCC's outline atomics call helpers in libgcc, which rustc does not link.
     no_outline = ["-mno-outline-atomics"] if platform.machine() in ("aarch64", "arm64") else []
-    subprocess.run(["cc", "-std=gnu11", "-I", str(repo / "src"), "-x", "c", "-", "-c", *no_outline, "-o", str(obj)],
+    subprocess.run(["cc", "-std=gnu11", "-fPIC", "-I", str(repo / "src"), "-x", "c", "-", "-c", *no_outline, "-o", str(obj)],
                    input=harness, text=True, check=True)
     rust = tmp_path / "parallel.rs"
     rust.write_text(f'''#![allow(non_camel_case_types)]
